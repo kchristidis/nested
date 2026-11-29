@@ -2,108 +2,118 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"log"
-	"net"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
-	"go.uber.org/zap"
-
-	"github.com/gogo/protobuf/proto"
-	"github.com/kchristidis/nested/lib/common"
 	"github.com/kchristidis/nested/lib/extended"
-	"github.com/pkg/errors"
-	"google.golang.org/grpc"
+	"go.uber.org/zap"
 )
 
-const (
-	commonServerAddress   = "localhost:5051"
-	extendedServerAddress = "localhost:5052"
-)
-
-var client common.GetClient
-var logger *zap.SugaredLogger
+const defaultShutdownTimeout = 5 * time.Second
 
 func main() {
-	// Setup logging
-	if plainLogger, err := zap.NewDevelopment(); err != nil {
-		log.Fatal(errors.Wrap(err, "failed to set up logging"))
-	} else {
-		logger = plainLogger.Sugar()
+	plainLogger, err := zap.NewDevelopment()
+	if err != nil {
+		log.Fatalf("failed to set up logging: %v", err)
 	}
+	defer func() {
+		_ = plainLogger.Sync()
+	}()
+	logger := plainLogger.Sugar()
 
-	// Launch the common gRPC server
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
 	go func() {
-		logger.Infof("Setting up common server at %s", commonServerAddress)
-		if err := common.NewServer(commonServerAddress); err != nil {
-			logger.Fatal(errors.Wrap(err, "failed to set up common server"))
+		select {
+		case sig := <-sigCh:
+			logger.Infof("Received %s, shutting down", sig)
+			cancel()
+		case <-ctx.Done():
 		}
 	}()
 
-	// Launch the common client
-	timeout := time.Second * 3
-	ticker := time.NewTicker(timeout / 6)
-loop:
-	for {
-		var err error
-		select {
-		case <-ticker.C:
-			if client, err = common.NewClient(commonServerAddress); err == nil {
-				ticker.Stop()
-				logger.Infof("Common client connected to %s", commonServerAddress)
-				break loop
-			}
-		case <-time.After(timeout):
-			ticker.Stop()
-			logger.Fatal(errors.Wrap(err, "failed to set up common client"))
+	if err := run(ctx, os.Args[1:], logger); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		logger.Errorf("extended-server exited with error: %v", err)
+		_ = plainLogger.Sync()
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, logger *zap.SugaredLogger) error {
+	return runWithConfigHook(ctx, args, logger, nil)
+}
+
+func runWithConfigHook(ctx context.Context, args []string, logger *zap.SugaredLogger, hook func(*extended.EmbeddedConfig)) error {
+	if logger == nil {
+		logger = zap.NewNop().Sugar()
+	}
+
+	fs := flag.NewFlagSet("extended-server", flag.ContinueOnError)
+	commonAddr := fs.String("common-addr", extended.DefaultCommonAddr, "TCP address for the embedded common gRPC server")
+	extendedAddr := fs.String("extended-addr", extended.DefaultExtendedAddr, "TCP address for the extended gRPC server")
+	dialTimeout := fs.Duration("dial-timeout", extended.DefaultDialTimeout, "timeout for connecting to the embedded common server")
+	shutdownTimeout := fs.Duration("shutdown-timeout", defaultShutdownTimeout, "timeout for graceful shutdown")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *dialTimeout <= 0 {
+		return errors.New("dial-timeout must be positive")
+	}
+	if *shutdownTimeout <= 0 {
+		return errors.New("shutdown-timeout must be positive")
+	}
+
+	cfg := extended.EmbeddedConfig{
+		CommonAddr:   *commonAddr,
+		ExtendedAddr: *extendedAddr,
+		DialTimeout:  *dialTimeout,
+		Logger:       logger,
+	}
+	if hook != nil {
+		hook(&cfg)
+	}
+
+	srv, err := extended.StartEmbedded(ctx, cfg)
+	if err != nil {
+		return err
+	}
+
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case err, ok := <-srv.Err():
+		if ok && err != nil {
+			serveErr = err
 		}
 	}
 
-	// Launch the extended server
-	if err := newServer(extendedServerAddress); err != nil {
-		logger.Fatal(errors.Wrap(err, "extended server failed"))
-	}
-}
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), *shutdownTimeout)
+	defer cancelShutdown()
 
-func newServer(serverAddress string) error {
-	srv := grpc.NewServer()
-	extended.RegisterGetServer(srv, &Server{})
-	lis, err := net.Listen("tcp", serverAddress)
-	if err != nil {
-		return errors.Wrap(err, "failed to bind extended server to local address")
+	shutdownErr := srv.Shutdown(shutdownCtx)
+	if serveErr != nil {
+		return serveErr
 	}
-	logger.Infof("Setting up extended server at %s", serverAddress)
-	return srv.Serve(lis)
-}
-
-// Server implements the gRPC server interface.
-type Server struct{}
-
-// Get returns the value saved in the data store.
-func (s *Server) Get(ctx context.Context, req *common.Request) (*extended.Response, error) {
-	var err error
-
-	// Unpack the request
-	ep := extended.Payload{}
-	if err = proto.Unmarshal(req.GetPayload(), &ep); err != nil {
-		return nil, errors.Wrap(err, "failed to unpack request")
+	if shutdownErr != nil {
+		return fmt.Errorf("graceful shutdown: %w", shutdownErr)
 	}
-	logger.Debugf("Received GET request with 'common.value' set to %d and 'extra' set to '%s'", ep.GetCommon().GetValue(), ep.GetExtra())
-
-	// Use common client
-	var cpm []byte // See: https://github.com/golang/go/wiki/CodeReviewComments#declaring-empty-slices
-	if cpm, err = proto.Marshal(ep.GetCommon()); err != nil {
-		return nil, errors.Wrap(err, "failed to pack request")
-	}
-	cr := new(common.Response)
-	if cr, err = client.Get(context.Background(), &common.Request{Payload: cpm}); err != nil {
-		return nil, errors.Wrap(err, "failed on common get")
-	}
-
-	// Apply the transformation present in the extended payload
-	if len(ep.GetExtra()) == 0 { // Do nothing
-		return &extended.Response{Type: &extended.Response_Common{Common: cr}}, nil
-	}
-	// Dummy way to show how the filter transformation would work
-	return &extended.Response{Type: &extended.Response_Extra{Extra: fmt.Sprintf("%d and %s", cr.GetValue(), ep.GetExtra())}}, nil
+	return nil
 }
